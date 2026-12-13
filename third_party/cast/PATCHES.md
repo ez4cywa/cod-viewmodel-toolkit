@@ -22,7 +22,7 @@ optional-material compatibility patch described below. Its bundled SHA-256 is
 `633ab934360aeb04e74eb72e9ad014b5bb8d56acbe452ca1fc4f0166b46231c6`.
 The bundled `castplugin.py` is a project-maintained patch with
 SHA-256
-`bcf5d84ff772d18dc56e6b4af84daf06c7e44c9ea13c44c9dcbb2e02092da656`.
+`ab4eb8d134146354d0c30562f1368f1756e621bfe61c296c3659b75249a4bb01`.
 
 The v2.01 Maya change was selectively merged on top of the ten existing local
 patches: [fix skeleton export parent indices](https://github.com/dtzxporter/cast/commit/02a759082b22e278ba8cc2aff4df9169bdfb2195).
@@ -75,11 +75,15 @@ default-material assignment, geometry/skin preservation and scene-only attachmen
     exception-safe per-operation scene/runtime settings. A private import never
     loads or saves `cast.cfg`; standalone registration resolves configuration
     beside its actual registered plugin path, not a hardcoded plugin name.
-13. Expose `utilityAnimationTargets(targets)` to map normalized CAST names to
-    full Maya DAG paths, with `None` meaning skip and missing keys retaining
-    name-based lookup. Node names are never changed. Curve-mode ancestor
-    overrides compare mapped paths; explicit blend-shape alias targets restrict
-    matching deformers to the mapped mesh's history.
+13. Expose `utilityAnimationTargets(targets, overrideTargets=None)` to map
+    normalized CAST names to full Maya DAG paths, with `None` meaning skip and
+    missing keys retaining name-based lookup. Node names are never changed.
+    Optional `overrideTargets` maps curve-mode override ancestor names
+    independently of key targets so skipped/prefixed weapon roots (e.g., BO4
+    dual-wield `tag_weapon` / `tag_weapon_le`) still match descendant
+    `CurveModeOverride` nodes; otherwise curve-mode ancestor overrides compare
+    mapped key paths. Explicit blend-shape alias targets restrict matching
+    deformers to the mapped mesh's history.
 14. Cache DAG, rest-transform, dependency-node and animation-curve lookups only
     within one animation import. Each clip starts with fresh caches even inside
     a shared parse/routing session. Nested target contexts and exceptions restore

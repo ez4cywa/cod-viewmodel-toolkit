@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented here.
 
+## [3.7.0] - 2026-12-13
+
+- Add native Maya support for Treyarch **Black Ops 4 (`t8`)** and **Black Ops Cold War (`t9`)**
+  viewmodel rigs and animations while keeping existing IW/MW/Vanguard/BO6/BO7 workflows unchanged.
+- Automatically detect `weapon:tag_weapon -> viewhands:tag_weapon_right` (and dual-wield
+  `tag_weapon` weapon roots) when default joint names are used on rigs without `j_gun`, across
+  preflight, single/dual builders, `Import CAST...`, drag-and-drop animation imports, batch
+  animation queues, and static SMD exports.
+- Zero local `rotate` and `jointOrient` alongside `translate` on parented weapon roots so
+  Treyarch viewhands mounts with ~48–49° rest world rotations (`tag_weapon_right` /
+  `tag_weapon_left`) no longer bake compensating orientation offsets into the attached weapon.
+- Allow single-weapon animation routing when viewhands has no colliding marker joint
+  (`viewhands_tag_weapon`), routing `tag_weapon` tracks cleanly to the attached weapon root while
+  retaining `protect_translation` guards and `CurveModeOverride` ancestor matching.
+- Extend the private CAST 2.01 backend (`utilityAnimationTargets(..., overrideTargets=None)`) so
+  dual-wield weapon roots skipped for keying still match `CurveModeOverride` (`tag_weapon` /
+  `tag_weapon_le` -> `relative`) for descendant joints such as `tag_clip`; update dual-wield
+  shared-curve validation for rigs without a colliding viewhands marker joint.
+- Add synthetic and optional real-asset BO4/BOCW regression coverage in
+  `tests/verify_treyarch_bo4_bocw_animation.py`. Blender receives version alignment only.
+
 ## [3.6.2] - 2026-10-24
 
 - Reset single-weapon animation state (`importReset=True`) when importing a new

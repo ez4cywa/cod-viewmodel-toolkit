@@ -67,6 +67,14 @@ DEFAULT_SOURCE_JOINT = "j_gun"
 DEFAULT_TARGET_JOINT = "tag_weapon"
 DEFAULT_LEFT_TARGET_JOINT = "tag_weapon_left"
 DEFAULT_RIGHT_TARGET_JOINT = "tag_weapon_right"
+# Treyarch BO4 (t8) / BOCW (t9) viewmodel convention: weapon root is
+# ``tag_weapon`` and viewhands expose ``tag_weapon_right`` / ``tag_weapon_left``
+# with no colliding weapon-root joint in viewhands.
+TREYARCH_SOURCE_JOINT = "tag_weapon"
+SINGLE_ATTACHMENT_FALLBACK_PAIRS = (
+    (TREYARCH_SOURCE_JOINT, DEFAULT_RIGHT_TARGET_JOINT),
+    (TREYARCH_SOURCE_JOINT, DEFAULT_LEFT_TARGET_JOINT),
+)
 PRODUCT_NAME = "CoD Viewmodel Toolkit"
 PRODUCT_SHORT_NAME = "CoD Viewmodel Toolkit"
 PLUGIN_BASENAME = "viewmodel_weapon_toolkit"
@@ -89,7 +97,7 @@ COMMAND_NAME = "viewmodelWeaponToolkit"
 LEGACY_COMMAND_NAME = "attachGun"
 WINDOW_NAME = "ViewmodelWeaponToolkitWindow"
 DUAL_WINDOW_NAME = "ViewmodelWeaponToolkitDualWindow"
-VERSION = "3.6.2"
+VERSION = "3.7.0"
 
 VIEWHANDS_OPTVAR = "attachGun_viewhandsPath"
 OUTPUT_DIR_OPTVAR = "attachGun_outputDir"
@@ -756,6 +764,44 @@ def _preflight_one(path, expected_joint, label):
     return result
 
 
+def _count_short_name(bone_names, expected_joint):
+    return sum(1 for name in bone_names if _short_name(name) == expected_joint)
+
+
+def _resolve_single_joint_pair(viewhands_bones, weapon_bones,
+                               source_joint, target_joint):
+    """Resolve default joint names for both IW/MW and Treyarch BO4/BOCW rigs."""
+    source_joint = source_joint.strip()
+    target_joint = target_joint.strip()
+    if (_count_short_name(viewhands_bones, target_joint) == 1 and
+            _count_short_name(weapon_bones, source_joint) == 1):
+        return source_joint, target_joint
+    if (source_joint, target_joint) == (
+            DEFAULT_SOURCE_JOINT, DEFAULT_TARGET_JOINT):
+        if (_count_short_name(weapon_bones, DEFAULT_SOURCE_JOINT) == 0 and
+                _count_short_name(weapon_bones, TREYARCH_SOURCE_JOINT) == 1 and
+                _count_short_name(viewhands_bones, DEFAULT_TARGET_JOINT) == 0 and
+                _count_short_name(viewhands_bones, DEFAULT_RIGHT_TARGET_JOINT) == 1):
+            log("auto-detected Treyarch BO4/BOCW joint mapping: weapon:%s -> viewhands:%s"
+                % (TREYARCH_SOURCE_JOINT, DEFAULT_RIGHT_TARGET_JOINT))
+            return TREYARCH_SOURCE_JOINT, DEFAULT_RIGHT_TARGET_JOINT
+    return source_joint, target_joint
+
+
+def _resolve_dual_source_joint(weapon_bones, source_joint):
+    """Resolve default weapon root for both IW/MW (j_gun) and BO4/BOCW (tag_weapon)."""
+    source_joint = source_joint.strip()
+    if _count_short_name(weapon_bones, source_joint) == 1:
+        return source_joint
+    if source_joint == DEFAULT_SOURCE_JOINT:
+        if (_count_short_name(weapon_bones, DEFAULT_SOURCE_JOINT) == 0 and
+                _count_short_name(weapon_bones, TREYARCH_SOURCE_JOINT) == 1):
+            log("auto-detected Treyarch BO4/BOCW dual weapon root: %s"
+                % TREYARCH_SOURCE_JOINT)
+            return TREYARCH_SOURCE_JOINT
+    return source_joint
+
+
 def preflight_inputs(viewhands_path, weapon_path,
                      source_joint=DEFAULT_SOURCE_JOINT,
                      target_joint=DEFAULT_TARGET_JOINT):
@@ -767,14 +813,27 @@ def preflight_inputs(viewhands_path, weapon_path,
     if source_joint.strip() == target_joint.strip():
         raise RuntimeError("Source and target joint names must be different")
 
+    viewhands_inventory = _cast_bone_inventory(viewhands_path)
+    weapon_inventory = _cast_bone_inventory(weapon_path)
+    resolved_source, resolved_target = _resolve_single_joint_pair(
+        viewhands_inventory["bone_names"],
+        weapon_inventory["bone_names"],
+        source_joint,
+        target_joint,
+    )
+    if resolved_source == resolved_target:
+        raise RuntimeError("Source and target joint names must be different")
+
     log("preflight viewhands: %s" % viewhands_path)
-    viewhands = _preflight_one(viewhands_path, target_joint.strip(), "Viewhands")
+    viewhands = _preflight_one(viewhands_path, resolved_target, "Viewhands")
     log("preflight weapon: %s" % weapon_path)
-    weapon = _preflight_one(weapon_path, source_joint.strip(), "Weapon")
+    weapon = _preflight_one(weapon_path, resolved_source, "Weapon")
     return {
         "single_weapon_only": True,
+        "source_joint": resolved_source,
+        "target_joint": resolved_target,
         "mapping": "weapon:%s -> viewhands:%s" % (
-            source_joint.strip(), target_joint.strip()),
+            resolved_source, resolved_target),
         "viewhands": viewhands,
         "weapon": weapon,
     }
@@ -1063,6 +1122,7 @@ def preflight_dual_inputs(
     weapon_full = _cast_bone_inventory(weapon_path)
     viewhands_names = list(viewhands_full["bone_names"])
     weapon_names = list(weapon_full["bone_names"])
+    source_joint = _resolve_dual_source_joint(weapon_names, source_joint)
     for joint_name in (left_target_joint, right_target_joint):
         matches = [name for name in viewhands_names
                    if _short_name(name) == joint_name]
@@ -1160,6 +1220,7 @@ def preflight_dual_inputs(
         "dual_wield": True,
         "same_weapon_duplicated": True,
         "animation_mode": animation_mode,
+        "source_joint": source_joint,
         "mapping": {
             "left": "weapon:%s -> viewhands:%s" % (
                 source_joint, left_target_joint),
@@ -1719,8 +1780,13 @@ def _node_from_uuid(node_uuid):
 
 
 def _resolve_viewhands_animation_joint(
-        source_joint, source_uuid, target_uuid):
-    """Find the renamed viewhands joint that owns source_joint animation."""
+        source_joint, source_uuid, target_uuid, allow_missing=True):
+    """Find the renamed viewhands joint that owns source_joint animation.
+
+    IW/MW rigs contain a colliding viewhands joint (e.g., ``j_gun``) renamed to
+    ``viewhands_j_gun``. Treyarch BO4/BOCW viewhands have no colliding
+    ``tag_weapon`` joint, so ``None`` is returned when none exists.
+    """
     expected = "viewhands_%s" % source_joint
     target_node = _node_from_uuid(target_uuid)
     target_parts = target_node.split("|")
@@ -1738,22 +1804,36 @@ def _resolve_viewhands_animation_joint(
         if _node_uuid(node) == source_uuid:
             continue
         candidates.append(node)
-    if len(candidates) != 1:
-        raise RuntimeError(
-            "Expected exactly one viewhands animation joint named %s; "
-            "found %d (%s)"
-            % (expected, len(candidates), ", ".join(candidates) or "none"))
-    return candidates[0]
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) == 0 and allow_missing:
+        return None
+    raise RuntimeError(
+        "Expected exactly one viewhands animation joint named %s; "
+        "found %d (%s)"
+        % (expected, len(candidates), ", ".join(candidates) or "none"))
 
 
 @contextmanager
 def _route_viewhands_animation_name(source_uuid, hand_uuid, source_joint):
-    """Route the CAST marker explicitly without renaming either skeleton."""
-    hand_node = _node_from_uuid(hand_uuid)
-    if source_uuid == hand_uuid:
-        raise RuntimeError("Animation marker must differ from the attached weapon root")
-    with _castplugin_module().utilityAnimationTargets({source_joint: hand_node}):
-        yield hand_node
+    """Route the CAST marker explicitly without renaming either skeleton.
+
+    When viewhands has a renamed colliding marker (MW/IW ``viewhands_j_gun``),
+    route ``source_joint`` curves to it. When viewhands has no colliding marker
+    (BO4/BOCW ``tag_weapon`` under ``tag_weapon_right``), route directly to the
+    attached weapon root so rotation tracks and ``CurveModeOverride`` ancestor
+    matches resolve cleanly on the weapon branch.
+    """
+    if hand_uuid:
+        hand_node = _node_from_uuid(hand_uuid)
+        if source_uuid == hand_uuid:
+            raise RuntimeError("Animation marker must differ from the attached weapon root")
+        with _castplugin_module().utilityAnimationTargets({source_joint: hand_node}):
+            yield hand_node
+    else:
+        source_node = _node_from_uuid(source_uuid)
+        with _castplugin_module().utilityAnimationTargets({source_joint: source_node}):
+            yield source_node
 
 
 def _resolve_unique_joint(imported_nodes, short_name, label):
@@ -1866,6 +1946,16 @@ def _route_dual_animation_names(state, side, selected_hand_names):
         raise RuntimeError("Viewhands animation marker is missing: %s" % source_joint)
     # Missing/disabled hands markers must not fall through to a weapon root.
     targets.setdefault(source_joint, None)
+    override_targets = {}
+    weapon_root_uuid = weapon.get(source_joint)
+    if weapon_root_uuid:
+        weapon_root_node = _node_from_uuid(weapon_root_uuid)
+        override_targets[source_joint] = weapon_root_node
+        if side == "left":
+            if source_joint == TREYARCH_SOURCE_JOINT:
+                override_targets["tag_weapon_le"] = weapon_root_node
+            elif source_joint == DEFAULT_SOURCE_JOINT:
+                override_targets["j_gun1"] = weapon_root_node
     for original_name, node_uuid in weapon.items():
         if original_name == source_joint:
             continue
@@ -1873,7 +1963,7 @@ def _route_dual_animation_names(state, side, selected_hand_names):
         if _short_name(node) != persistent_prefix + original_name:
             raise RuntimeError("Dual weapon joint name changed before import: %s" % node)
         targets[original_name] = node
-    with _castplugin_module().utilityAnimationTargets(targets):
+    with _castplugin_module().utilityAnimationTargets(targets, override_targets):
         yield
 
 
@@ -2153,7 +2243,36 @@ def _zero_translation(node, remove_animation=False):
         cmds.setAttr(attribute, 0)
 
 
-def _find_current_attachment(source_joint, target_joint):
+def _zero_orientation(node):
+    """Zero local rotate and jointOrient so a parented weapon root aligns cleanly.
+
+    IW/MW mount tags have identity world orientation, so this is a no-op there.
+    BO4/BOCW ``tag_weapon_right`` / ``tag_weapon_left`` have ~48-49 deg rest
+    world rotation; without clearing the compensating orientation baked by
+    ``cmds.parent(..., absolute=True)``, weapon animations remain permanently
+    tilted.
+    """
+    channels = ["rotate"]
+    if cmds.nodeType(node) == "joint":
+        channels.append("jointOrient")
+    for channel in channels:
+        for axis in "XYZ":
+            attribute = "%s.%s%s" % (node, channel, axis)
+            if not cmds.objExists(attribute):
+                continue
+            if cmds.getAttr(attribute, lock=True):
+                raise RuntimeError("Orientation attribute is locked: %s" % attribute)
+            incoming = _incoming_plugs(attribute)
+            if incoming:
+                raise RuntimeError(
+                    "Cannot zero %s; incoming connection(s): %s"
+                    % (attribute, ", ".join(incoming)))
+            if not cmds.getAttr(attribute, settable=True):
+                raise RuntimeError("Orientation attribute is not settable: %s" % attribute)
+            cmds.setAttr(attribute, 0)
+
+
+def _attachment_pairs(source_joint, target_joint):
     pairs = []
     for source in cmds.ls(type="joint", long=True) or []:
         if _short_name(source) != source_joint:
@@ -2165,12 +2284,41 @@ def _find_current_attachment(source_joint, target_joint):
             continue
         if _short_name(parent[0]) == target_joint:
             pairs.append((source, parent[0]))
+    return pairs
 
-    if len(pairs) != 1:
+
+def _resolve_current_attachment(source_joint=DEFAULT_SOURCE_JOINT,
+                                target_joint=DEFAULT_TARGET_JOINT):
+    """Find the active single-weapon attachment, supporting MW and BO4/BOCW."""
+    pairs = _attachment_pairs(source_joint, target_joint)
+    if len(pairs) == 1:
+        return pairs[0][0], pairs[0][1], source_joint, target_joint
+    if len(pairs) > 1:
         raise RuntimeError(
             "Expected exactly one current attachment %s -> %s; found %d"
             % (source_joint, target_joint, len(pairs)))
-    return pairs[0]
+    if (source_joint, target_joint) == (
+            DEFAULT_SOURCE_JOINT, DEFAULT_TARGET_JOINT):
+        fallback = []
+        for fb_source, fb_target in SINGLE_ATTACHMENT_FALLBACK_PAIRS:
+            for src, dst in _attachment_pairs(fb_source, fb_target):
+                fallback.append((src, dst, fb_source, fb_target))
+        if len(fallback) == 1:
+            return fallback[0]
+        if len(fallback) > 1:
+            raise RuntimeError(
+                "Expected exactly one current attachment; found %d (%s)"
+                % (len(fallback), ", ".join(
+                    "%s -> %s" % (item[2], item[3]) for item in fallback)))
+    raise RuntimeError(
+        "Expected exactly one current attachment %s -> %s; found %d"
+        % (source_joint, target_joint, len(pairs)))
+
+
+def _find_current_attachment(source_joint, target_joint):
+    source_node, target_node, _, _ = _resolve_current_attachment(
+        source_joint, target_joint)
+    return source_node, target_node
 
 
 def validate_attachment(source_joint=DEFAULT_SOURCE_JOINT,
@@ -2547,6 +2695,9 @@ def _build_single_attachment(viewhands_path, weapon_path, options=None):
         target_joint=options.target_joint,
     )
 
+    resolved_source_joint = preflight["source_joint"]
+    resolved_target_joint = preflight["target_joint"]
+
     if cmds.file(query=True, modified=True) and not options.force_new_scene:
         raise RuntimeError(
             "Current Maya scene has unsaved changes. Save it or explicitly "
@@ -2554,7 +2705,7 @@ def _build_single_attachment(viewhands_path, weapon_path, options=None):
 
     log("=== %s v%s start ===" % (PRODUCT_NAME, VERSION))
     log("mapping weapon:%s -> viewhands:%s" % (
-        options.source_joint, options.target_joint))
+        resolved_source_joint, resolved_target_joint))
     warnings = []
 
     with _temporary_cast_import_settings(options):
@@ -2562,10 +2713,10 @@ def _build_single_attachment(viewhands_path, weapon_path, options=None):
 
         hands_import = import_cast(viewhands_path, HANDS_NAMESPACE)
         target_node = _resolve_unique_joint(
-            hands_import["nodes"], options.target_joint, "Viewhands")
+            hands_import["nodes"], resolved_target_joint, "Viewhands")
         target_uuid = _node_uuid(target_node)
         renamed_collisions = _rename_viewhands_joint_collisions(
-            hands_import["nodes"], options.source_joint)
+            hands_import["nodes"], resolved_source_joint)
         for collision in renamed_collisions:
             warnings.append(
                 "Renamed the viewhands joint that collided with the weapon "
@@ -2574,7 +2725,7 @@ def _build_single_attachment(viewhands_path, weapon_path, options=None):
 
         weapon_import = import_cast(weapon_path, WEAPON_NAMESPACE)
         source_node = _resolve_unique_joint(
-            weapon_import["nodes"], options.source_joint, "Weapon")
+            weapon_import["nodes"], resolved_source_joint, "Weapon")
         source_uuid = _node_uuid(source_node)
 
     target_node = _node_from_uuid(target_uuid)
@@ -2600,9 +2751,10 @@ def _build_single_attachment(viewhands_path, weapon_path, options=None):
     target_node = _node_from_uuid(target_uuid)
 
     _zero_translation(source_node, remove_animation=False)
+    _zero_orientation(source_node)
     verification = validate_attachment(
-        options.source_joint,
-        options.target_joint,
+        resolved_source_joint,
+        resolved_target_joint,
         source_node=source_node,
         target_node=target_node,
     )
@@ -2615,8 +2767,8 @@ def _build_single_attachment(viewhands_path, weapon_path, options=None):
         weapon_path=weapon_path,
         viewhands_size=os.path.getsize(viewhands_path),
         weapon_size=os.path.getsize(weapon_path),
-        source_joint_name=options.source_joint,
-        target_joint_name=options.target_joint,
+        source_joint_name=resolved_source_joint,
+        target_joint_name=resolved_target_joint,
         source_node=verification["source_node"],
         target_node=verification["target_node"],
         source_uuid=verification["source_uuid"],
@@ -2896,13 +3048,22 @@ def validate_dual_wield():
         shared_range = _curve_time_range(shared_curves)
         expected_shared_range = tuple(
             float(value) for value in state["right_clip_range"])
-        if not shared_curves or len(shared_range) != 2 or any(
-                abs(actual - wanted) > 1e-6
-                for actual, wanted in zip(
-                    shared_range, expected_shared_range)):
-            raise RuntimeError(
-                "Shared hands curve range is %s; expected right clip %s"
-                % (shared_range, expected_shared_range))
+        has_shared_marker = state["source_joint"] in state["hands_joint_uuids"]
+        if has_shared_marker:
+            if not shared_curves or len(shared_range) != 2 or any(
+                    abs(actual - wanted) > 1e-6
+                    for actual, wanted in zip(
+                        shared_range, expected_shared_range)):
+                raise RuntimeError(
+                    "Shared hands curve range is %s; expected right clip %s"
+                    % (shared_range, expected_shared_range))
+        elif shared_curves:
+            if (len(shared_range) != 2 or
+                    shared_range[0] < expected_shared_range[0] - 1e-6 or
+                    shared_range[1] > expected_shared_range[1] + 1e-6):
+                raise RuntimeError(
+                    "Shared hands curve range is %s; expected within right clip %s"
+                    % (shared_range, expected_shared_range))
     else:
         shared_uuids = [
             node_uuid
@@ -2911,15 +3072,18 @@ def validate_dual_wield():
         shared_curves = _animation_curves_for_uuids(shared_uuids)
         shared_times = cmds.keyframe(
             shared_curves, query=True, timeChange=True) or []
-        for side in DUAL_SIDES:
-            clip_range = tuple(
-                float(value)
-                for value in state["%s_clip_range" % side])
-            if not any(clip_range[0] <= float(time) <= clip_range[1]
-                       for time in shared_times):
-                raise RuntimeError(
-                    "Shared hands tracks contain no keys in the %s clip"
-                    % side)
+        has_shared_marker = state["source_joint"] in state["hands_joint_uuids"]
+        if has_shared_marker or shared_times:
+            for side in DUAL_SIDES:
+                clip_range = tuple(
+                    float(value)
+                    for value in state["%s_clip_range" % side])
+                if has_shared_marker and not any(
+                        clip_range[0] <= float(time) <= clip_range[1]
+                        for time in shared_times):
+                    raise RuntimeError(
+                        "Shared hands tracks contain no keys in the %s clip"
+                        % side)
     return {
         "state_node": state_node,
         "animation_mode": state["animation_mode"],
@@ -2994,6 +3158,7 @@ def attach_dual_wield(
         right_target_joint=options.right_target_joint,
         reference_pose_path=options.reference_pose_path,
     )
+    resolved_source_joint = preflight["source_joint"]
     viewhands_path = _validate_cast_path(viewhands_path, "Viewhands")
     weapon_path = _validate_cast_path(weapon_path, "Weapon")
     left_animation_path = _validate_cast_path(
@@ -3022,7 +3187,7 @@ def attach_dual_wield(
         left_target_uuid = _node_uuid(left_target)
         right_target_uuid = _node_uuid(right_target)
         renamed_collisions = _rename_viewhands_joint_collisions(
-            hands_import["nodes"], options.source_joint)
+            hands_import["nodes"], resolved_source_joint)
         for collision in renamed_collisions:
             warning = "Renamed the viewhands animation marker: %s -> %s" % (
                 collision["old_path"], collision["new_path"])
@@ -3036,8 +3201,8 @@ def attach_dual_wield(
         right_weapon_joint_uuids = _prefix_imported_joints(
             right_import["nodes"], options.right_prefix)
 
-    left_source_uuid = left_weapon_joint_uuids[options.source_joint]
-    right_source_uuid = right_weapon_joint_uuids[options.source_joint]
+    left_source_uuid = left_weapon_joint_uuids[resolved_source_joint]
+    right_source_uuid = right_weapon_joint_uuids[resolved_source_joint]
     left_source = _node_from_uuid(left_source_uuid)
     right_source = _node_from_uuid(right_source_uuid)
     left_target = _node_from_uuid(left_target_uuid)
@@ -3047,10 +3212,12 @@ def attach_dual_wield(
     cmds.parent(left_source, left_target, absolute=True)
     left_source = _node_from_uuid(left_source_uuid)
     _zero_translation(left_source, remove_animation=False)
+    _zero_orientation(left_source)
     log("parenting %s under %s" % (right_source, right_target))
     cmds.parent(right_source, right_target, absolute=True)
     right_source = _node_from_uuid(right_source_uuid)
     _zero_translation(right_source, remove_animation=False)
+    _zero_orientation(right_source)
 
     cast_bind_model = None
     cast_bind_error = ""
@@ -3088,7 +3255,7 @@ def attach_dual_wield(
         "plugin_version": VERSION,
         "animation_mode": options.animation_mode,
         "shared_hands_source": options.shared_hands_source,
-        "source_joint": options.source_joint,
+        "source_joint": resolved_source_joint,
         "left_target_joint": options.left_target_joint,
         "right_target_joint": options.right_target_joint,
         "left_prefix": options.left_prefix,
@@ -3180,7 +3347,7 @@ def attach_dual_wield(
         weapon_path=weapon_path,
         viewhands_size=os.path.getsize(viewhands_path),
         weapon_size=os.path.getsize(weapon_path),
-        source_joint_name=options.left_prefix + options.source_joint,
+        source_joint_name=options.left_prefix + resolved_source_joint,
         target_joint_name=options.left_target_joint,
         source_node=left_verification["source_node"],
         target_node=left_verification["target_node"],
@@ -3853,8 +4020,8 @@ def _run_animation_queue(viewhands_path, weapon_path, paths, options,
                             _LAST_RESULT = result
                             result.animation_verification = import_animation_file(
                                 job[0], protect_translation=True,
-                                source_joint=options.source_joint,
-                                target_joint=options.target_joint)
+                                source_joint=baseline_result.source_joint_name,
+                                target_joint=baseline_result.target_joint_name)
                             if not result.animation_verification["anim_curve_count"]:
                                 raise RuntimeError("Animation contains no matching joint tracks")
                             result.frame_range = tuple(
@@ -3933,8 +4100,9 @@ def _set_playback_range_from_curves(curves):
     return _set_scene_animation_range((start, end))
 
 
-def _animation_inventory_matches_scene(inventory, source_joint, hand_uuid):
-    hand_node = _node_from_uuid(hand_uuid)
+def _animation_inventory_matches_scene(inventory, source_joint,
+                                       source_target_uuid):
+    routed_node = _node_from_uuid(source_target_uuid)
     blend_shapes = None
     for record in inventory["curve_records"]:
         node_name = record["node"]
@@ -3946,7 +4114,7 @@ def _animation_inventory_matches_scene(inventory, source_joint, hand_uuid):
                    for deformer in blend_shapes):
                 return True
             continue
-        target = hand_node if node_name == source_joint else node_name
+        target = routed_node if node_name == source_joint else node_name
         if not cmds.objExists(target):
             continue
         matches = cmds.ls(target, long=True) or []
@@ -3965,24 +4133,36 @@ def import_animation_file(animation_path,
 
     animation_path = _validate_cast_path(animation_path, "Animation")
     inventory = _cast_animation_inventory(animation_path)
-    current = validate_attachment(source_joint, target_joint)
+    source_node, target_node, resolved_source, resolved_target = (
+        _resolve_current_attachment(source_joint, target_joint))
+    current = validate_attachment(
+        resolved_source,
+        resolved_target,
+        source_node=source_node,
+        target_node=target_node,
+    )
     source_uuid = current["source_uuid"]
     target_uuid = current["target_uuid"]
     hand_node = _resolve_viewhands_animation_joint(
-        source_joint, source_uuid, target_uuid)
-    hand_uuid = _node_uuid(hand_node)
+        resolved_source, source_uuid, target_uuid)
+    hand_uuid = _node_uuid(hand_node) if hand_node else ""
+    routed_uuid = hand_uuid or source_uuid
     ensure_cast_plugin()
     if not _animation_inventory_matches_scene(
-            inventory, source_joint, hand_uuid):
+            inventory, resolved_source, routed_uuid):
         raise RuntimeError("Imported animation created no matching keyframes")
     framerate = _set_scene_framerate_from_animation(animation_path)
     log("safely importing animation: %s" % animation_path)
-    log("routing %s tracks to %s (UUID %s)" % (
-        source_joint, hand_node, hand_uuid))
+    if hand_uuid:
+        log("routing %s tracks to %s (UUID %s)" % (
+            resolved_source, hand_node, hand_uuid))
+    else:
+        log("routing %s directly to attached weapon root %s (UUID %s)" % (
+            resolved_source, source_node, source_uuid))
     with _temporary_cast_animation_settings(
             import_at_time=False, import_reset=True):
         with _route_viewhands_animation_name(
-                source_uuid, hand_uuid, source_joint):
+                source_uuid, hand_uuid, resolved_source):
             new_nodes = cmds.file(
                 animation_path,
                 i=True,
@@ -3998,8 +4178,8 @@ def import_animation_file(animation_path,
         source_node = _node_from_uuid(source_uuid)
         _zero_translation(source_node, remove_animation=True)
         current = validate_attachment(
-            source_joint,
-            target_joint,
+            resolved_source,
+            resolved_target,
             source_node=source_node,
             target_node=_node_from_uuid(target_uuid),
         )
@@ -4014,7 +4194,8 @@ def import_animation_file(animation_path,
     # Re-import can reuse existing curves, so returnNewNodes is not a complete
     # list of animation targets (notably when reopening a metric output MA).
     for record in inventory["curve_records"]:
-        targets = ([_node_from_uuid(hand_uuid)] if record["node"] == source_joint else
+        targets = ([_node_from_uuid(routed_uuid)]
+                   if record["node"] == resolved_source else
                    cmds.ls(record["node"], type="joint", long=True) or [])
         attribute = "rotate" if record["property"] == "rq" else record["property"]
         if len(targets) == 1 and cmds.objExists(targets[0] + "." + attribute):
@@ -4046,8 +4227,10 @@ def import_animation_file(animation_path,
         "animation_range": animation_range,
         "playback_range": playback_range,
         "translation_protected": bool(protect_translation),
-        "routed_hand_node": _node_from_uuid(hand_uuid),
+        "routed_hand_node": _node_from_uuid(hand_uuid) if hand_uuid else "",
         "routed_hand_uuid": hand_uuid,
+        "source_joint": resolved_source,
+        "target_joint": resolved_target,
         "verification": current,
     }
 
@@ -4319,15 +4502,17 @@ def _has_attachment_drop_evidence(
         source_joint=DEFAULT_SOURCE_JOINT,
         target_joint=DEFAULT_TARGET_JOINT):
     """Detect a scene that appears to be a toolkit result."""
-    hand_name = "viewhands_%s" % source_joint
-    if any(_short_name(node) == hand_name
-           for node in cmds.ls(type="joint", long=True) or []):
-        return True
+    candidate_pairs = [(source_joint, target_joint)]
+    if (source_joint, target_joint) == (
+            DEFAULT_SOURCE_JOINT, DEFAULT_TARGET_JOINT):
+        candidate_pairs.extend(SINGLE_ATTACHMENT_FALLBACK_PAIRS)
+    hand_names = {"viewhands_%s" % src for src, _ in candidate_pairs}
     for node in cmds.ls(type="joint", long=True) or []:
-        if _short_name(node) != source_joint:
-            continue
+        short = _short_name(node)
+        if short in hand_names:
+            return True
         parent = cmds.listRelatives(node, parent=True, fullPath=True) or []
-        if len(parent) == 1 and _short_name(parent[0]) == target_joint:
+        if len(parent) == 1 and (short, _short_name(parent[0])) in candidate_pairs:
             return True
     return False
 
@@ -4338,9 +4523,16 @@ def _animation_drop_attachment_state(
     """Return valid/absent/invalid without guessing between scene joints."""
     evidence = _has_attachment_drop_evidence(source_joint, target_joint)
     try:
-        current = validate_attachment(source_joint, target_joint)
+        source_node, target_node, resolved_source, resolved_target = (
+            _resolve_current_attachment(source_joint, target_joint))
+        current = validate_attachment(
+            resolved_source,
+            resolved_target,
+            source_node=source_node,
+            target_node=target_node,
+        )
         _resolve_viewhands_animation_joint(
-            source_joint, current["source_uuid"], current["target_uuid"])
+            resolved_source, current["source_uuid"], current["target_uuid"])
     except Exception as exc:
         if evidence:
             return "invalid", str(exc)

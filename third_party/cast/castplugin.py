@@ -95,10 +95,13 @@ def utilityOperationOptions(options=None, runtime=None):
 
 
 @contextmanager
-def utilityAnimationTargets(targets=None):
+def utilityAnimationTargets(targets=None, overrideTargets=None):
     """Route CAST names to full Maya DAG paths, or None to explicitly skip.
 
-    Missing keys retain normal name lookup. Targets and lookup caches are local
+    Missing keys retain normal name lookup. Optional overrideTargets maps
+    normalized CurveModeOverride ancestor names independently from key targets,
+    allowing skipped/prefixed roots (such as dual-wield BO4 tag_weapon) to keep
+    descendant curve-mode overrides active. Targets and lookup caches are local
     to this operation; callers must not rename/reparent nodes during import.
     Nested contexts replace their parent's mapping and restore it on exit.
     """
@@ -111,9 +114,17 @@ def utilityAnimationTargets(targets=None):
         if name in normalized and normalized[name] != target:
             raise ValueError("Conflicting CAST animation target: %s" % name)
         normalized[name] = target
+    normalizedOverrides = {}
+    for name, target in dict(overrideTargets or {}).items():
+        name = utilitySanitize(name)
+        if target is not None and (not isinstance(target, str) or not target.startswith("|")):
+            raise ValueError("CAST override target must be a full DAG path or None: %s" % name)
+        if name in normalizedOverrides and normalizedOverrides[name] != target:
+            raise ValueError("Conflicting CAST override target: %s" % name)
+        normalizedOverrides[name] = target
     previous = _animationState
-    _animationState = {"targets": normalized, "nodes": {}, "curves": {},
-                       "parents": {}, "blendShapes": None}
+    _animationState = {"targets": normalized, "overrideTargets": normalizedOverrides,
+                       "nodes": {}, "curves": {}, "parents": {}, "blendShapes": None}
     try:
         yield
     finally:
@@ -634,8 +645,14 @@ def utilityResolveCurveModeOverride(name, mode, overrides, isTranslate=False, is
 
                 overrideName = utilitySanitize(override.NodeName())
                 targets = _animationState["targets"] if _animationState is not None else {}
-                matches = (targets[overrideName] == parentPath
-                           if overrideName in targets else overrideName == parentName)
+                overrideTargets = (_animationState.get("overrideTargets", {})
+                                   if _animationState is not None else {})
+                if overrideName in overrideTargets:
+                    matches = overrideTargets[overrideName] == parentPath
+                elif overrideName in targets:
+                    matches = targets[overrideName] == parentPath
+                else:
+                    matches = overrideName == parentName
                 if matches:
                     return override.Mode()
 
@@ -2616,7 +2633,9 @@ def importAnimationNode(node, path):
     # Multiple clips in one read session must not retain scene/API objects or
     # rest data from the previous clip (which may reset/create curves).
     targets = _animationState["targets"] if _animationState is not None else {}
-    with utilityAnimationTargets(targets):
+    overrideTargets = (_animationState.get("overrideTargets", {})
+                       if _animationState is not None else {})
+    with utilityAnimationTargets(targets, overrideTargets):
         return _importAnimationNode(node, path)
 
 

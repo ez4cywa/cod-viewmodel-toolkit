@@ -14,7 +14,7 @@ CAST_MODULE_SHA256 = (
     "633ab934360aeb04e74eb72e9ad014b5bb8d56acbe452ca1fc4f0166b46231c6"
 )
 CAST_PLUGIN_SHA256 = (
-    "bcf5d84ff772d18dc56e6b4af84daf06c7e44c9ea13c44c9dcbb2e02092da656"
+    "ab4eb8d134146354d0c30562f1368f1756e621bfe61c296c3659b75249a4bb01"
 )
 
 
@@ -45,7 +45,7 @@ def main():
     required_markers = (
         'version = "2.01"',
         'def utilityOperationOptions(options=None, runtime=None):',
-        'def utilityAnimationTargets(targets=None):',
+        'def utilityAnimationTargets(targets=None, overrideTargets=None):',
         'def utilityNamespaceName(name):',
         'def utilityNewShadingNode(nodeType, name=None, **options):',
         'if jointPathName in uniqueBones:',
